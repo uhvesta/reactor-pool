@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,6 +38,7 @@ import reactor.core.publisher.BaseSubscriber;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
+import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import reactor.pool.InstrumentedPool;
@@ -629,5 +631,202 @@ class GracefulShutdownInstrumentedPoolTest {
 
 		assertThat(gsPool.acquireTracker).as("acquireTracker after cancel").hasValue(1);
 		assertThat(gsPool.metrics().pendingAcquireSize()).as("pendingAcquireSize").isZero();
+	}
+
+	@Test
+	void disposeGracefullyCompletesWhenLastPendingAcquireCancelled() {
+		Sinks.One<String> allocator = Sinks.one();
+		GracefulShutdownInstrumentedPool<String> gsPool = PoolBuilder.from(allocator.asMono())
+			.sizeBetween(0, 1)
+			.buildPoolAndDecorateWith(InstrumentedPoolDecorators::gracefulShutdown);
+
+		Disposable pendingAcquire = gsPool.acquire().subscribe();
+		assertThat(gsPool.acquireTracker).hasValue(1);
+
+		Mono<Void> shutdown = gsPool.disposeGracefully(Duration.ofSeconds(10));
+		assertThat(gsPool.isInGracePeriod()).isTrue();
+
+		pendingAcquire.dispose();
+
+		StepVerifier.create(shutdown)
+			.expectComplete()
+			.verify(Duration.ofSeconds(2));
+
+		assertThat(gsPool.acquireTracker).hasValue(0);
+		assertThat(gsPool.isInGracePeriod()).isFalse();
+		assertThat(gsPool.isDisposed()).isTrue();
+	}
+
+	@Test
+	void disposeGracefullyCompletesWhenLastPendingAcquireErrors() {
+		Sinks.One<String> allocator = Sinks.one();
+		GracefulShutdownInstrumentedPool<String> gsPool = PoolBuilder.from(allocator.asMono())
+			.sizeBetween(0, 1)
+			.buildPoolAndDecorateWith(InstrumentedPoolDecorators::gracefulShutdown);
+
+		AtomicReference<Throwable> acquireError = new AtomicReference<>();
+		gsPool.acquire().subscribe(v -> { }, acquireError::set);
+		assertThat(gsPool.acquireTracker).hasValue(1);
+
+		Mono<Void> shutdown = gsPool.disposeGracefully(Duration.ofSeconds(10));
+		assertThat(gsPool.isInGracePeriod()).isTrue();
+
+		allocator.tryEmitError(new IllegalStateException("boom"));
+
+		StepVerifier.create(shutdown)
+			.expectComplete()
+			.verify(Duration.ofSeconds(2));
+
+		assertThat(acquireError.get()).isInstanceOf(IllegalStateException.class);
+		assertThat(gsPool.acquireTracker).hasValue(0);
+		assertThat(gsPool.isInGracePeriod()).isFalse();
+		assertThat(gsPool.isDisposed()).isTrue();
+	}
+
+	@Test
+	void acquireSubscribedAfterDisposeGracefullyFailsFast() {
+		GracefulShutdownInstrumentedPool<String> gsPool = PoolBuilder.from(Mono.just("foo"))
+			.sizeBetween(0, 2)
+			.buildPoolAndDecorateWith(InstrumentedPoolDecorators::gracefulShutdown);
+
+		PooledRef<String> ref1 = gsPool.acquire().block();
+		assertThat(ref1).isNotNull();
+
+		// Obtain cold Mono before graceful shutdown, subscribe after graceful shutdown has started
+		Mono<PooledRef<String>> deferredAcquire = gsPool.acquire();
+
+		Mono<Void> shutdown = gsPool.disposeGracefully(Duration.ofSeconds(5));
+		assertThat(gsPool.isInGracePeriod()).isTrue();
+
+		StepVerifier.create(deferredAcquire)
+			.verifyErrorSatisfies(e -> assertThat(e)
+				.isInstanceOf(PoolShutdownException.class)
+				.hasMessage("The pool is being gracefully shut down and won't accept new acquire calls"));
+
+		ref1.release().block();
+		StepVerifier.create(shutdown).expectComplete().verify(Duration.ofSeconds(2));
+		assertThat(gsPool.acquireTracker).hasValue(0);
+		assertThat(gsPool.isDisposed()).isTrue();
+	}
+
+	@Test
+	void acquireConcurrentWithDisposeGracefullyDoesNotBypassShutdown() throws InterruptedException {
+		GracefulShutdownInstrumentedPool<String> gsPool = PoolBuilder.from(Mono.just("foo"))
+			.sizeBetween(0, 1)
+			.buildPoolAndDecorateWith(InstrumentedPoolDecorators::gracefulShutdown);
+
+		AtomicBoolean shutdownCompleted = new AtomicBoolean();
+		AtomicBoolean acquiredAfterShutdownCompleted = new AtomicBoolean();
+		AtomicReference<Throwable> unexpectedError = new AtomicReference<>();
+
+		Thread acquirer = new Thread(() -> {
+			try {
+				PooledRef<String> ref = gsPool.acquire().block();
+				if (ref != null) {
+					if (shutdownCompleted.get()) {
+						acquiredAfterShutdownCompleted.set(true);
+					}
+					ref.release().block();
+				}
+			}
+			catch (Throwable t) {
+				if (!(t instanceof PoolShutdownException)) {
+					unexpectedError.set(t);
+				}
+			}
+		});
+
+		Thread disposer = new Thread(() -> {
+			try {
+				gsPool.disposeGracefully(Duration.ofSeconds(5)).block();
+				shutdownCompleted.set(true);
+			}
+			catch (Throwable t) {
+				unexpectedError.set(t);
+			}
+		});
+
+		acquirer.start();
+		disposer.start();
+		acquirer.join();
+		disposer.join();
+
+		assertThat(unexpectedError.get()).isNull();
+		assertThat(acquiredAfterShutdownCompleted.get())
+			.as("acquire must not deliver a ref after disposeGracefully has already completed")
+			.isFalse();
+		assertThat(gsPool.acquireTracker).hasValue(0);
+		assertThat(gsPool.isDisposed()).isTrue();
+	}
+
+	@Test
+	void disposeGracefullyConcurrentWithLastReleaseCancelsTimeout() throws InterruptedException {
+		AtomicReference<Disposable> scheduledTimeout = new AtomicReference<>();
+		Scheduler trackingScheduler = new Scheduler() {
+			final Scheduler delegate = Schedulers.parallel();
+
+			@Override
+			public Disposable schedule(Runnable task) {
+				return delegate.schedule(task);
+			}
+
+			@Override
+			public Disposable schedule(Runnable task, long delay, TimeUnit unit) {
+				Disposable d = delegate.schedule(task, delay, unit);
+				scheduledTimeout.set(d);
+				return d;
+			}
+
+			@Override
+			public Worker createWorker() {
+				return delegate.createWorker();
+			}
+		};
+
+		GracefulShutdownInstrumentedPool<String> gsPool = PoolBuilder.from(Mono.just("foo"))
+			.sizeBetween(0, 1)
+			.evictInBackground(Duration.ofHours(1), trackingScheduler)
+			.buildPoolAndDecorateWith(InstrumentedPoolDecorators::gracefulShutdown);
+
+		PooledRef<String> ref = gsPool.acquire().block();
+		assertThat(ref).isNotNull();
+
+		AtomicReference<Mono<Void>> shutdownMono = new AtomicReference<>();
+		AtomicReference<Throwable> unexpectedError = new AtomicReference<>();
+
+		Thread disposer = new Thread(() -> {
+			try {
+				shutdownMono.set(gsPool.disposeGracefully(Duration.ofSeconds(30)));
+			}
+			catch (Throwable t) {
+				unexpectedError.set(t);
+			}
+		});
+
+		Thread releaser = new Thread(() -> {
+			try {
+				ref.release().block();
+			}
+			catch (Throwable t) {
+				unexpectedError.set(t);
+			}
+		});
+
+		disposer.start();
+		releaser.start();
+		disposer.join();
+		releaser.join();
+
+		assertThat(unexpectedError.get()).isNull();
+		assertThat(shutdownMono.get()).isNotNull();
+		shutdownMono.get().block(Duration.ofSeconds(5));
+
+		Disposable timeoutDisposable = scheduledTimeout.get();
+		if (timeoutDisposable != null) {
+			assertThat(timeoutDisposable.isDisposed())
+				.as("scheduled graceful timeout task must be cancelled when graceful shutdown finishes early")
+				.isTrue();
+		}
+		assertThat(gsPool.isDisposed()).isTrue();
 	}
 }

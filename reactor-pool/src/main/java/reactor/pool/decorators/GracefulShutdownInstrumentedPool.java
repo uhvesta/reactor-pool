@@ -67,7 +67,7 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 	final InstrumentedPool<T> originalPool;
 	final Scheduler           timeoutScheduler;
 
-	Disposable timeout;
+	final Disposable.Swap     timeout;
 
 	GracefulShutdownInstrumentedPool(InstrumentedPool<T> originalPool) {
 		this.originalPool = Objects.requireNonNull(originalPool, "originalPool");
@@ -75,9 +75,7 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 		this.isGracefulShutdown = new AtomicInteger();
 		this.gracefulNotifier = Sinks.empty();
 
-		//worst case scenario, if releases end up disposing this one instead of the real timeout one,
-		//then the CAS inside the timeout task will prevent double shutdown anyway.
-		this.timeout = Disposables.single();
+		this.timeout = Disposables.swap();
 
 		Scheduler forTimeout;
 		try {
@@ -121,6 +119,13 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 		}
 		return Mono.defer(() -> {
 			acquireTracker.incrementAndGet();
+			if (isGracefulShutdown.get() > 0) {
+				if (acquireTracker.decrementAndGet() == 0) {
+					tryGracefulDone().subscribe(v -> { },
+						shutdownError -> LOGGER.warn("Error during the graceful shutdown after rejected acquire", shutdownError));
+				}
+				return Mono.error(new PoolShutdownException("The pool is being gracefully shut down and won't accept new acquire calls"));
+			}
 			AtomicInteger state = new AtomicInteger(ACQUIRE_PENDING);
 			return (timeout == null ? originalPool.acquire() : originalPool.acquire(timeout))
 				//accommodate for the fact that the underlying pool might reject the acquire itself, or it could be cancelled.
@@ -128,7 +133,10 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 				.doFinally(st -> {
 					if ((st == SignalType.ON_ERROR || st == SignalType.CANCEL)
 							&& state.compareAndSet(ACQUIRE_PENDING, ACQUIRE_COUNTED_DOWN)) {
-						acquireTracker.decrementAndGet();
+						if (acquireTracker.decrementAndGet() == 0) {
+							tryGracefulDone().subscribe(v -> { },
+								shutdownError -> LOGGER.warn("Error during the graceful shutdown after acquire termination", shutdownError));
+						}
 					}
 				})
 				//wrap the PooledRef so that we detect releases. a ref delivered after the cancel has already been counted down,
@@ -182,7 +190,7 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 			}
 
 			//implement a timer that will trigger if not all released within the provided Duration
-			timeout = timeoutScheduler.schedule(() -> {
+			timeout.update(timeoutScheduler.schedule(() -> {
 					if (isGracefulShutdown.compareAndSet(1, 2)) {
 						//pending acquires haven't yet all been released, timing out
 						originalPool
@@ -198,7 +206,7 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 				},
 				gracefulTimeout.toMillis(),
 				TimeUnit.MILLISECONDS
-			);
+			));
 			//from there on, acquire() calls will get rejected
 		}
 		return gracefulNotifier.asMono();
@@ -232,7 +240,7 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 			//the timeout hasn't come into play. cancel it for good measure
 			timeout.dispose();
 			return originalPool.disposeLater()
-				.doFinally(st -> gracefulNotifier.emitEmpty(Sinks.EmitFailureHandler.FAIL_FAST));
+				.doFinally(st -> gracefulNotifier.tryEmitEmpty());
 		}
 		return Mono.empty();
 	}
