@@ -230,6 +230,9 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 		if (poolConfig.allocationStrategy()
 		              .permitMinimum() > 0) {
 			return Mono.deferContextual(ctx -> {
+				if (isDisposed()) {
+					return Mono.just(0);
+				}
 				recordInteractionTimestamp();
 				int initSize = poolConfig.allocationStrategy()
 				                         .getPermits(0);
@@ -237,16 +240,21 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 					return Mono.just(0);
 				}
 				@SuppressWarnings({ "unchecked", "rawtypes" }) //rawtypes added since javac actually complains
-				Mono<POOLABLE>[] allWarmups = new Mono[initSize];
+				Mono<Integer>[] allWarmups = new Mono[initSize];
 				for (int i = 0; i < initSize; i++) {
 					long start = clock.millis();
 					allWarmups[i] = poolConfig.allocator()
 					                          .contextWrite(ctx)
-					                          .doOnNext(p -> {
+					                          .flatMap(p -> {
 						                          metricsRecorder.recordAllocationSuccessAndLatency(
 								                          clock.millis() - start);
 						                          //the pool slot won't access this pool instance until after it has been constructed
-					                              elementOffer(p);
+						                          if (!elementOffer(p)) {
+							                          QueuePooledRef<POOLABLE> tempRef = createSlot(p);
+							                          tempRef.markDestroy();
+							                          return destroyPoolable(tempRef).thenReturn(0);
+						                          }
+						                          return Mono.just(1);
 					                          })
 					                          .doOnError(e -> {
 						                          metricsRecorder.recordAllocationFailureAndLatency(
@@ -259,7 +267,7 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 				// the parallelism can be controlled from configuration.
 				int mergeConcurrency = Math.min(poolConfig.allocationStrategy().warmupParallelism(), allWarmups.length);
 				return Flux.merge(Flux.fromArray(allWarmups), mergeConcurrency)
-				           .reduce(0, (count, p) -> count + 1);
+				           .reduce(0, Integer::sum);
 			});
 		}
 		else {
@@ -524,8 +532,13 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 		if (irq == null) {
 			return false;
 		}
-		if (irq.offer(createSlot(element))) {
+		QueuePooledRef<POOLABLE> slot = createSlot(element);
+		if (irq.offer(slot)) {
 			incrementIdle();
+			if (isDisposed() && irq.remove(slot)) {
+				decrementIdle();
+				return false;
+			}
 			return true;
 		}
 		return false;
