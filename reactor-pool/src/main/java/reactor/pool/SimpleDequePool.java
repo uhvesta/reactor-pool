@@ -97,7 +97,7 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 	private static final AtomicIntegerFieldUpdater<SimpleDequePool> IDLE_SIZE =
 		AtomicIntegerFieldUpdater.newUpdater(SimpleDequePool.class, "idleSize");
 
-	@Nullable Disposable evictionTask;
+	final Disposable.Swap evictionTask = Disposables.swap();
 
 	SimpleDequePool(PoolConfig<POOLABLE> poolConfig) {
 		super(poolConfig, Loggers.getLogger(SimpleDequePool.class));
@@ -128,12 +128,11 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 
 
 	void scheduleEviction() {
-		if (!poolConfig.evictInBackgroundInterval().isZero()) {
+		if (!poolConfig.evictInBackgroundInterval().isZero() && !isDisposed()) {
 			long nanosEvictionInterval = poolConfig.evictInBackgroundInterval().toNanos();
-			this.evictionTask = poolConfig.evictInBackgroundScheduler().schedule(this::evictInBackground, nanosEvictionInterval, TimeUnit.NANOSECONDS);
-		}
-		else {
-			this.evictionTask = Disposables.disposed();
+			Disposable next = poolConfig.evictInBackgroundScheduler().schedule(this::evictInBackground, nanosEvictionInterval, TimeUnit.NANOSECONDS);
+			// If disposeLater() already disposed evictionTask, update() immediately disposes `next`.
+			this.evictionTask.update(next);
 		}
 	}
 
@@ -187,9 +186,7 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 					PENDING.getAndSet(this, TERMINATED);
 			if (q != TERMINATED) {
 				//stop reaper thread
-				if (this.evictionTask != null) {
-					this.evictionTask.dispose();
-				}
+				this.evictionTask.dispose();
 
 				Borrower<POOLABLE> p;
 				while ((p = q.pollFirst()) != null) {
@@ -283,7 +280,7 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 	void cancelAcquire(Borrower<POOLABLE> borrower) {
 		if (!isDisposed()) { //ignore pool disposed
 			ConcurrentLinkedDeque<Borrower<POOLABLE>> q = this.pending;
-			if (q.remove(borrower)) {
+			if (q != TERMINATED && q.remove(borrower)) {
 				PENDING_SIZE.decrementAndGet(this);
 			}
 		}
@@ -514,7 +511,7 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 
 	@Override
 	public int pendingAcquireSize() {
-		return pendingSize;
+		return PENDING.get(this) == TERMINATED ? 0 : pendingSize;
 	}
 
 	@Override
@@ -582,11 +579,19 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 	void pendingOffer(Borrower<POOLABLE> pending) {
 		ConcurrentLinkedDeque<Borrower<POOLABLE>> pendingQueue = this.pending;
 		if (pendingQueue == TERMINATED) {
+			pending.fail(new PoolShutdownException());
 			return;
 		}
 		int postOffer = pendingSize;
 		if (pendingQueue.offerLast(pending)) {
 			postOffer = PENDING_SIZE.incrementAndGet(this);
+			if (this.pending == TERMINATED) {
+				if (pendingQueue.remove(pending)) {
+					PENDING_SIZE.decrementAndGet(this);
+				}
+				pending.fail(new PoolShutdownException());
+				return;
+			}
 		}
 
 		int idle = idleSize;
@@ -695,8 +700,8 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 				}
 
 				if (pool.isDisposed()) {
-					ACQUIRED.decrementAndGet(pool); //immediately clean up state
 					if (markDestroy()) {
+						ACQUIRED.decrementAndGet(pool); //immediately clean up state
 						return pool.destroyPoolable(this);
 					}
 					else {
@@ -710,8 +715,8 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 					                         .apply(poolable);
 				}
 				catch (Throwable releaseError) {
-					ACQUIRED.decrementAndGet(pool); //immediately clean up state
 					if (markDestroy()) {
+						ACQUIRED.decrementAndGet(pool); //immediately clean up state
 						return pool.destroyPoolable(this)
 								.onErrorResume(destroyError ->
 									Mono.error(new IllegalStateException("Couldn't apply releaseHandler nor destroyHandler",
