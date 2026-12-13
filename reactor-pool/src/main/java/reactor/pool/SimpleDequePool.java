@@ -361,19 +361,35 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 					}
 					Borrower<POOLABLE> borrower = pendingPoll(borrowers);
 					if (borrower == null || borrower.get()) {
+						if (isDisposed()) {
+							if (slot.markDestroy()) {
+								destroyPoolable(slot).subscribe();
+							}
+							return;
+						}
+						boolean addedIdle;
 						if (idleResourceLeastRecentlyUsed) {
-							resources.offerFirst(slot);
+							addedIdle = resources.offerFirst(slot);
 						}
 						else {
-							resources.offerLast(slot);
+							addedIdle = resources.offerLast(slot);
 						}
-						incrementIdle();
+						if (addedIdle) {
+							incrementIdle();
+						}
+						if (isDisposed() && addedIdle && resources.remove(slot) && slot.markDestroy()) {
+							decrementIdle();
+							destroyPoolable(slot).subscribe();
+							return;
+						}
 						//we expect to detect a disposed pool in the next round
 						//or the Borrower was cancelled
 						continue;
 					}
 					if (isDisposed()) {
-						slot.invalidate().subscribe(); //TODO double check this is enough
+						if (slot.markDestroy()) {
+							destroyPoolable(slot).subscribe();
+						}
 						borrower.fail(new PoolShutdownException());
 						return;
 					}
@@ -421,6 +437,7 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 							continue; //we expect to detect pool is shut down in next round or the Borrower was cancelled
 						}
 						if (isDisposed()) {
+							poolConfig.allocationStrategy().returnPermits(permits);
 							borrower.fail(new PoolShutdownException());
 							return;
 						}
