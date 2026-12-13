@@ -16,10 +16,13 @@
 
 package reactor.pool.introspection;
 
+import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.LinkedList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 
 import reactor.core.Exceptions;
 import reactor.core.publisher.Mono;
@@ -119,8 +122,12 @@ public final class SamplingAllocationStrategy implements AllocationStrategy {
 	public final double                returningSamplingRate;
 	final        BitSet                returningSampleDecisions;
 
-	long countGetting   = 0L;
-	long countReturning = 0L;
+	volatile long countGetting   = 0L;
+	volatile long countReturning = 0L;
+	static final AtomicLongFieldUpdater<SamplingAllocationStrategy> COUNT_GETTING =
+			AtomicLongFieldUpdater.newUpdater(SamplingAllocationStrategy.class, "countGetting");
+	static final AtomicLongFieldUpdater<SamplingAllocationStrategy> COUNT_RETURNING =
+			AtomicLongFieldUpdater.newUpdater(SamplingAllocationStrategy.class, "countReturning");
 
 	SamplingAllocationStrategy(AllocationStrategy delegate, double gettingSamplingRate, double returningSamplingRate) {
 		if (gettingSamplingRate < 0d || gettingSamplingRate > 1d) {
@@ -174,7 +181,7 @@ public final class SamplingAllocationStrategy implements AllocationStrategy {
 		if (gettingSamplingRate == 0d) {
 			return;
 		}
-		long c = countGetting++;
+		long c = COUNT_GETTING.getAndIncrement(this);
 		boolean doSample;
 		if (gettingSamplingRate == 1d) {
 			doSample = true;
@@ -195,7 +202,7 @@ public final class SamplingAllocationStrategy implements AllocationStrategy {
 		if (returningSamplingRate == 0d) {
 			return;
 		}
-		long c = countReturning++;
+		long c = COUNT_RETURNING.getAndIncrement(this);
 		boolean doSample;
 		if (returningSamplingRate == 1d) {
 			doSample = true;
@@ -206,7 +213,7 @@ public final class SamplingAllocationStrategy implements AllocationStrategy {
 		}
 
 		if (doSample) {
-			synchronized (gettingSamples) {
+			synchronized (returningSamples) {
 				returningSamples.add(new RuntimeException("sample #" + c + ", returnPermits(" + returned +") while granted=" + permitGranted()));
 			}
 		}
@@ -226,11 +233,21 @@ public final class SamplingAllocationStrategy implements AllocationStrategy {
 			sampleReturning(returned);
 		}
 		catch (Throwable permitError) {
-			RuntimeException cause = Exceptions.multiple(gettingSamples);
+			List<Throwable> gettingSnapshot;
+			int gettingSize;
+			synchronized (gettingSamples) {
+				gettingSize = this.gettingSamples.size();
+				gettingSnapshot = new ArrayList<>(this.gettingSamples);
+			}
+			int returningSize;
+			synchronized (returningSamples) {
+				returningSize = this.returningSamples.size();
+			}
+			RuntimeException cause = Exceptions.multiple(gettingSnapshot);
 			throw new IllegalArgumentException(
 					String.format("Return permits failed, see cause for %d getPermits samples (%d%% of %d calls) and %d returnPermits samples (%d%% of %d calls). Reason: %s",
-							this.gettingSamples.size(), (int) (gettingSamplingRate * 100d), this.countGetting,
-							this.returningSamples.size(), (int) (returningSamplingRate * 100d), this.countReturning,
+							gettingSize, (int) (gettingSamplingRate * 100d), COUNT_GETTING.get(this),
+							returningSize, (int) (returningSamplingRate * 100d), COUNT_RETURNING.get(this),
 							permitError.getMessage()),
 					cause);
 		}

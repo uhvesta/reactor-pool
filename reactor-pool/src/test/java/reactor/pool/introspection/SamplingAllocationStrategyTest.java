@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2025 VMware Inc. or its affiliates, All Rights Reserved.
+ * Copyright (c) 2021-2026 VMware Inc. or its affiliates, All Rights Reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,9 @@
 
 package reactor.pool.introspection;
 
+import java.util.concurrent.atomic.AtomicReference;
+
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
@@ -193,6 +196,60 @@ class SamplingAllocationStrategyTest {
 				.as("returningSamples")
 				.isNotEmpty()
 				.hasSize(5);
+	}
+
+	@Test
+	void concurrentGetAndReturnPermitsCountAndSample() throws InterruptedException {
+		SamplingAllocationStrategy strategy = SamplingAllocationStrategy.sizeBetweenWithSampling(0, 100, 1.0d, 1.0d);
+
+		Runnable worker = () -> {
+			for (int i = 0; i < 10; i++) {
+				int got = strategy.getPermits(1);
+				strategy.returnPermits(got);
+			}
+		};
+
+		Thread t1 = new Thread(worker, "sampler-1");
+		Thread t2 = new Thread(worker, "sampler-2");
+		t1.start();
+		t2.start();
+		t1.join();
+		t2.join();
+
+		assertThat(strategy.countGetting).isEqualTo(20L);
+		assertThat(strategy.countReturning).isEqualTo(20L);
+		assertThat(strategy.gettingSamples).hasSize(20);
+		assertThat(strategy.returningSamples).hasSize(20);
+	}
+
+	@Test
+	void concurrentGetPermitsAndFailingReturnPermitsThrowsIllegalArgumentNotCme() throws InterruptedException {
+		SamplingAllocationStrategy strategy = SamplingAllocationStrategy.sizeBetweenWithSampling(0, 100, 1.0d, 1.0d);
+		AtomicReference<@Nullable Throwable> error = new AtomicReference<>();
+
+		Thread getter = new Thread(() -> {
+			for (int i = 0; i < 20; i++) {
+				strategy.getPermits(1);
+			}
+		}, "getter");
+
+		Thread returner = new Thread(() -> {
+			try {
+				strategy.returnPermits(200);
+			}
+			catch (Throwable t) {
+				error.set(t);
+			}
+		}, "returner");
+
+		getter.start();
+		returner.start();
+		getter.join();
+		returner.join();
+
+		assertThat(error.get())
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("Return permits failed");
 	}
 
 }
